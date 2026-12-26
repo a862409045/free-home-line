@@ -97,7 +97,8 @@ const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
 const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
 
-let LINES = {}; // path -> {uuidBuf, ur_host, ur_port}
+let LINES = {}; // path -> {uuidBuf, ur_host, ur_port, auth_token}
+const lastAuthToken = {}; // path -> last known Proxy-Authorization token, kept when a config refresh drops the field (e.g. patrol-sync rewriting only host/port)
 
 function uuidBytes(u) {
   const hex = String(u).replace(/-/g, '');
@@ -261,7 +262,8 @@ function fetchConfig(url, redirectsLeft) {
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
           if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+            if (l.auth_token) lastAuthToken[l.path] = l.auth_token;
+            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id, auth_token: l.auth_token || lastAuthToken[l.path] || '' };
           }
         }
         if (Object.keys(next).length) {
@@ -403,7 +405,9 @@ function dialAttempt(line, host, port, cb) {
   const fail = (kind, msg) => { const e = new Error(msg); e.kind = kind; finish(e); };
   const sendConnect = () => {
     if (!cancelled && !done) {
-      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+      // 2026-12-26: the UR edge requires CONNECT authentication; without it dials fail (407, or ~31s refuse from sandbox/Render IPs). The token is the live proxy's auth_token, sent as Basic base64(token + ':') — the same as curl --proxy-user "token:". Raw token after Basic does NOT work (407).
+      const auth = line.auth_token ? `Proxy-Authorization: Basic ${Buffer.from(line.auth_token + ':', 'utf8').toString('base64')}\r\n` : '';
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}Proxy-Connection: keep-alive\r\n\r\n`);
     }
   };
   if (sock) {
