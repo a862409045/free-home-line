@@ -287,6 +287,9 @@ function fetchConfig(url, redirectsLeft) {
 fetchConfig();
 
 const server = http.createServer((req, res) => {
+  // Absolute-form proxy requests (GET http://target/path) go through
+  // the same upstream dial as CONNECT; everything else is the Notes page.
+  if (/^https?:\/\//i.test(String(req.url || ''))) return handleAbsoluteFormProxy(req, res);
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade+token+probe -->');
 });
@@ -311,6 +314,116 @@ server.on('upgrade', (req, socket, head) => {
   req._line = LINES[pathname];
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
+
+// --- plain HTTP CONNECT proxy -------------------------------------------
+// 2026-12-27: expose the residential exit as a plain HTTPS proxy, so a
+// client that only speaks proxy settings (host/port, optional user/pass)
+// can use it without VLESS. A client pointing an HTTPS proxy at this
+// entry's public host sends CONNECT target:443; we dial the same UR
+// edge with the same auth as the VLESS path and splice the sockets.
+// Absolute-form plain-HTTP requests (GET http://target/path) are
+// forwarded the same way. NO AUTHENTICATION on this endpoint: the
+// random tunnel hostname is the only guard. Anyone who learns the
+// public hostname can use this line, so the hostname must never be
+// shared or published.
+function pickProxyLine() {
+  const lines = Object.values(LINES);
+  return lines.length ? lines[0] : null;
+}
+
+function pipeSockets(a, b) {
+  // Bidirectional splice with cleanup: an error/close on either side
+  // destroys the other. pipe() applies backpressure both ways.
+  const onErr = () => { try { a.destroy(); } catch {} try { b.destroy(); } catch {} };
+  a.on('error', onErr);
+  b.on('error', onErr);
+  a.on('close', () => { try { b.destroy(); } catch {} });
+  b.on('close', () => { try { a.destroy(); } catch {} });
+  a.pipe(b);
+  b.pipe(a);
+}
+
+function parseHostPort(u) {
+  const s = String(u || '').trim();
+  let m = /^\[([^\]]+)\]:(\d+)$/.exec(s);
+  if (m) return { host: m[1], port: Number(m[2]) };
+  m = /^([^:]+):(\d+)$/.exec(s);
+  if (m) return { host: m[1], port: Number(m[2]) };
+  return null;
+}
+
+server.on('connect', (req, clientSocket, head) => {
+  // req.url is "host:port" for CONNECT.
+  const target = parseHostPort(req.url);
+  if (!target) { try { clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch {} return; }
+  const line = pickProxyLine();
+  if (!line) { try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} return; }
+  console.log('proxy CONNECT', line.id, '->', target.host + ':' + target.port);
+  dialViaProxy(line, target.host, target.port, (err, upstream, rest) => {
+    if (err || !upstream) {
+      console.log('proxy CONNECT failed', line.id, err && err.kind);
+      try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+      return;
+    }
+    console.log('proxy CONNECT ok', line.id);
+    upstream.setTimeout(0);
+    try {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (rest && rest.length) clientSocket.write(rest);
+      if (head && head.length) upstream.write(head);
+    } catch { upstream.destroy(); try { clientSocket.destroy(); } catch {} return; }
+    pipeSockets(clientSocket, upstream);
+  });
+});
+
+// Absolute-form plain-HTTP proxy request: GET http://target/path.
+// Rewrites to origin form, forwards through the same upstream dial,
+// and streams the upstream's raw response bytes straight back to the
+// client socket (they already are a complete HTTP response, so res is
+// left untouched). Connection: close to the upstream keeps the splice
+// simple: the client socket ends when the response completes.
+function handleAbsoluteFormProxy(req, res) {
+  let target;
+  try { target = new URL(req.url); } catch { res.writeHead(400); res.end(); return; }
+  if (target.protocol !== 'http:') {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('only http:// absolute-form is supported; use CONNECT for https:// targets');
+    return;
+  }
+  const host = target.hostname;
+  const port = Number(target.port) || 80;
+  const line = pickProxyLine();
+  if (!line) { res.writeHead(502); res.end(); return; }
+  console.log('proxy', req.method, line.id, '->', host + ':' + port + target.pathname);
+  dialViaProxy(line, host, port, (err, upstream, rest) => {
+    if (err || !upstream) {
+      try { res.writeHead(502); res.end(); } catch {}
+      return;
+    }
+    upstream.setTimeout(0);
+    const headers = { ...req.headers };
+    delete headers['proxy-connection'];
+    delete headers['proxy-authorization'];
+    headers['host'] = target.host;
+    headers['connection'] = 'close';
+    const path = (target.pathname || '/') + (target.search || '');
+    let head = `${req.method} ${path} HTTP/1.1\r\n`;
+    for (const [k, v] of Object.entries(headers)) {
+      if (Array.isArray(v)) { for (const x of v) head += `${k}: ${x}\r\n`; }
+      else if (v !== undefined) head += `${k}: ${v}\r\n`;
+    }
+    head += '\r\n';
+    const clientSocket = req.socket;
+    try { upstream.write(head); } catch { upstream.destroy(); try { res.writeHead(502); res.end(); } catch {} return; }
+    req.on('error', () => upstream.destroy());
+    req.pipe(upstream);
+    if (rest && rest.length) { try { clientSocket.write(rest); } catch {} }
+    upstream.on('data', (d) => { try { clientSocket.write(d); } catch {} });
+    upstream.on('end', () => { try { clientSocket.end(); } catch {} });
+    upstream.on('error', () => { try { clientSocket.destroy(); } catch {} });
+    clientSocket.on('error', () => upstream.destroy());
+  });
+}
 
 // --- warm pool ----------------------------------------------------------
 // Pre-established TLS sockets to each line's UR edge, keyed by
