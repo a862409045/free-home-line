@@ -57,6 +57,8 @@
 // SELFHEAL_DEGRADE=0 restores the pre-revision watchdog exactly.
 const http = require('http');
 const https = require('https');
+const net = require('net');
+const crypto = require('crypto');
 const tls = require('tls');
 const { WebSocketServer } = require('ws');
 
@@ -425,6 +427,194 @@ function handleAbsoluteFormProxy(req, res) {
   });
 }
 
+// --- SOCKS5 proxy (multiplexed on the same port) ------------------------
+// 2026-12-27: the public host has only ONE bought public port, so
+// SOCKS5 shares the HTTP server's port. The front door (bottom of
+// file) peeks the first byte of each new TCP connection: 0x05 is a
+// SOCKS5 greeting (HTTP methods start with ASCII letters, a TLS
+// ClientHello with 0x16); anything else goes to the HTTP server with
+// the byte pushed back via unshift(), so its parser sees the whole
+// stream. Username/password auth (method 0x02) is REQUIRED;
+// credentials come from SOCKS_USER / SOCKS_PASS env vars, read at
+// startup. If either is unset, every login fails closed. After auth,
+// CONNECT is dialed through the same UR edge with the same auth as
+// the VLESS and CONNECT paths; BIND and UDP ASSOCIATE are refused
+// (0x07). No credential is ever logged.
+const SOCKS_USER = process.env.SOCKS_USER || '';
+const SOCKS_PASS = process.env.SOCKS_PASS || '';
+
+function socksCredsOk(user, pass) {
+  if (!SOCKS_USER || !SOCKS_PASS) return false;
+  const u = Buffer.from(user, 'utf8');
+  const p = Buffer.from(pass, 'utf8');
+  const eu = Buffer.from(SOCKS_USER, 'utf8');
+  const ep = Buffer.from(SOCKS_PASS, 'utf8');
+  if (u.length !== eu.length || p.length !== ep.length) return false;
+  return crypto.timingSafeEqual(u, eu) && crypto.timingSafeEqual(p, ep);
+}
+
+// Buffered reader over a socket: read(n, cb) delivers exactly n bytes
+// (or null on close/error); unread() returns bytes buffered past the
+// last completed read (forwarded upstream after a successful CONNECT).
+// detach() removes the reader's listeners (call before splicing the
+// socket to another stream, so bytes are not consumed twice).
+function makeSockReader(socket, firstChunk) {
+  let buf = firstChunk && firstChunk.length ? Buffer.from(firstChunk) : Buffer.alloc(0);
+  let waiters = [];
+  let closed = false;
+  const pump = () => {
+    while (waiters.length && buf.length >= waiters[0].n) {
+      const w = waiters.shift();
+      const out = buf.subarray(0, w.n);
+      buf = buf.subarray(w.n);
+      w.cb(out);
+    }
+  };
+  const failAll = () => {
+    const ws = waiters; waiters = [];
+    for (const w of ws) w.cb(null);
+  };
+  const onData = (d) => { buf = Buffer.concat([buf, d]); pump(); };
+  const onGone = () => { closed = true; failAll(); };
+  socket.on('data', onData);
+  socket.on('error', onGone);
+  socket.on('close', onGone);
+  return {
+    read(n, cb) {
+      if (closed) return cb(null);
+      waiters.push({ n, cb });
+      pump();
+    },
+    unread() { return buf; },
+    detach() {
+      socket.removeListener('data', onData);
+      socket.removeListener('error', onGone);
+      socket.removeListener('close', onGone);
+    },
+  };
+}
+
+// Read a SOCKS5 address field by ATYP. cb(host) with the host string,
+// cb(null) on unknown ATYP, cb(undefined) if the socket died.
+function readSocksAddress(reader, atyp, cb) {
+  if (atyp === 0x01) {
+    reader.read(4, (b) => {
+      if (!b) return cb(undefined);
+      cb([...b].join('.'));
+    });
+  } else if (atyp === 0x03) {
+    reader.read(1, (lb) => {
+      if (!lb) return cb(undefined);
+      reader.read(lb[0], (db) => {
+        if (!db) return cb(undefined);
+        cb(db.toString('utf8'));
+      });
+    });
+  } else if (atyp === 0x04) {
+    reader.read(16, (b) => {
+      if (!b) return cb(undefined);
+      const parts = [];
+      for (let i = 0; i < 8; i++) parts.push(b.readUInt16BE(i * 2).toString(16));
+      cb(parts.join(':'));
+    });
+  } else {
+    cb(null);
+  }
+}
+
+function handleSocks5(socket, firstChunk) {
+  const reader = makeSockReader(socket, firstChunk);
+  let dead = false;
+  const hsTimer = setTimeout(() => { dead = true; try { socket.destroy(); } catch {} }, 15000);
+  const fail = () => { if (dead) return; dead = true; clearTimeout(hsTimer); try { socket.destroy(); } catch {} };
+  const reply = (bytes) => { try { socket.write(Buffer.from(bytes)); } catch {} };
+  // Reply then close gracefully (lets the bytes flush first).
+  const replyEnd = (bytes) => {
+    if (dead) return;
+    dead = true;
+    clearTimeout(hsTimer);
+    try {
+      socket.write(Buffer.from(bytes), () => { try { socket.end(); } catch {} });
+    } catch { try { socket.destroy(); } catch {} }
+  };
+  const errReply = (code) => [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+
+  // 1. greeting: VER, NMETHODS, METHODS[]
+  reader.read(2, (head) => {
+    if (!head || dead) return fail();
+    if (head[0] !== 0x05) return fail();
+    const nMethods = head[1];
+    reader.read(nMethods, (methods) => {
+      if (!methods || dead) return fail();
+      if (![...methods].includes(0x02)) return replyEnd([0x05, 0xFF]);
+      reply([0x05, 0x02]);
+      // 2. username/password subnegotiation (RFC 1929):
+      // VER(0x01), ULEN, UNAME, PLEN, PASSWD
+      reader.read(2, (uh) => {
+        if (!uh || dead) return fail();
+        if (uh[0] !== 0x01) return fail();
+        reader.read(uh[1], (uname) => {
+          if (!uname || dead) return fail();
+          reader.read(1, (ph) => {
+            if (!ph || dead) return fail();
+            reader.read(ph[0], (passwd) => {
+              if (!passwd || dead) return fail();
+              if (!socksCredsOk(uname.toString('utf8'), passwd.toString('utf8'))) {
+                return replyEnd([0x01, 0x01]);
+              }
+              reply([0x01, 0x00]);
+              // 3. request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
+              reader.read(4, (rh) => {
+                if (!rh || dead) return fail();
+                if (rh[0] !== 0x05) return fail();
+                const cmd = rh[1];
+                const atyp = rh[3];
+                if (cmd !== 0x01) {
+                  // BIND (0x02), UDP ASSOCIATE (0x03) and anything else:
+                  // command not supported. Consume the address field
+                  // first so the reply is well-formed, then close.
+                  return readSocksAddress(reader, atyp, () => replyEnd(errReply(0x07)));
+                }
+                readSocksAddress(reader, atyp, (host) => {
+                  if (host === null) return replyEnd(errReply(0x08));
+                  if (host === undefined) return fail();
+                  reader.read(2, (pb) => {
+                    if (!pb || dead) return fail();
+                    const port = pb.readUInt16BE(0);
+                    const line = pickProxyLine();
+                    if (!line) return replyEnd(errReply(0x01));
+                    console.log('socks5 CONNECT', line.id, '->', host + ':' + port);
+                    clearTimeout(hsTimer);
+                    dialViaProxy(line, host, port, (err, upstream, rest) => {
+                      if (dead || socket.destroyed) { if (upstream) upstream.destroy(); return; }
+                      if (err || !upstream) {
+                        const code = err && err.kind === 'refused' ? 0x05
+                          : err && err.kind === 'timeout' ? 0x04 : 0x01;
+                        console.log('socks5 CONNECT failed', line.id, err && err.kind);
+                        return replyEnd(errReply(code));
+                      }
+                      console.log('socks5 CONNECT ok', line.id);
+                      upstream.setTimeout(0);
+                      reader.detach();
+                      reply([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                      const leftover = reader.unread();
+                      try {
+                        if (leftover && leftover.length) upstream.write(leftover);
+                        if (rest && rest.length) socket.write(rest);
+                      } catch { upstream.destroy(); try { socket.destroy(); } catch {} return; }
+                      pipeSockets(socket, upstream);
+                    });
+                  });
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+}
+
 // --- warm pool ----------------------------------------------------------
 // Pre-established TLS sockets to each line's UR edge, keyed by
 // line id + host:port so a config rotation drops stale pools.
@@ -751,4 +941,22 @@ if (SELFPROBE_MS > 0) {
   setTimeout(selfProbeOnce, Math.min(SELFPROBE_MS, 5000));
 }
 
-server.listen(PORT, '0.0.0.0', () => console.log('listening on', PORT));
+// --- first-byte multiplexing ----------------------------------------------
+// One public port serves HTTP (Notes / absolute-form proxy), WebSocket
+// VLESS, HTTP CONNECT proxy, and SOCKS5. A new TCP connection's first
+// byte decides: 0x05 is a SOCKS5 greeting (HTTP methods start with
+// ASCII letters, a TLS ClientHello with 0x16); anything else goes to
+// the HTTP server with the byte pushed back via unshift(), so its
+// parser sees the complete stream.
+const front = net.createServer((socket) => {
+  socket.once('data', (chunk) => {
+    if (chunk.length > 0 && chunk[0] === 0x05) {
+      handleSocks5(socket, chunk);
+    } else {
+      socket.unshift(chunk);
+      server.emit('connection', socket);
+    }
+  });
+  socket.on('error', () => { try { socket.destroy(); } catch {} });
+});
+front.listen(PORT, '0.0.0.0', () => console.log('listening on', PORT));
